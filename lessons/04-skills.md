@@ -1,0 +1,282 @@
+# Lesson 4: Skills
+
+## Concept
+
+Skills are **modular, reusable capabilities** that extend the agent's expertise on demand. Instead of stuffing everything into the system prompt (expensive, noisy), skills use **progressive disclosure**:
+
+| Level | When Loaded | Token Cost | Content |
+|-------|-------------|------------|---------|
+| **Metadata** | Always (at startup) | ~50 tokens/skill | Name + description in system prompt |
+| **Instructions** | When triggered | ~500-2000 tokens | Full SKILL.md with workflows and guidance |
+| **Resources** | As needed | Varies | Referenced files, templates, scripts |
+
+This pattern is inspired by [Anthropic's Agent Skills architecture](https://platform.claude.com/docs/en/agents-and-tools/agent-skills/overview). The key insight: **the agent always knows what skills exist** (metadata), but only loads the full instructions **when it decides the skill is relevant**.
+
+### How It Works
+
+1. On startup, all skill metadata (name + description) is injected into the system prompt
+2. The agent sees a task that matches a skill's description
+3. The agent calls the `LoadSkill` tool to read the full instructions
+4. The instructions guide the agent's approach to the task
+
+This is token-efficient: 10 skills cost ~500 tokens in metadata, but you'd need 10,000+ tokens to load all their instructions upfront.
+
+---
+
+## Skills Folder Structure
+
+```
+skills/
+├── refactor/
+│   ├── metadata.yaml       ← Always loaded (name + when to use)
+│   └── SKILL.md            ← Loaded on demand (detailed instructions)
+├── add-tests/
+│   ├── metadata.yaml
+│   └── SKILL.md
+└── fix-bug/
+    ├── metadata.yaml
+    └── SKILL.md
+```
+
+**`metadata.yaml`** example:
+```yaml
+name: refactor
+description: >
+  Restructure existing code to improve readability, reduce duplication,
+  or improve performance. Use when the user asks to refactor, clean up,
+  simplify, or reorganize code.
+```
+
+**`SKILL.md`** example (loaded only when triggered):
+```markdown
+# Refactor Skill
+
+## Workflow
+
+1. Read the target code using the context agent
+2. Identify the refactoring pattern (extract method, rename, simplify conditional, etc.)
+3. Explain the proposed change to the user
+4. Apply the edit using the EditFile tool
+5. Verify the change doesn't break anything by reading surrounding code
+
+## Principles
+
+- Preserve behavior: refactoring must not change what the code does
+- Small steps: make one change at a time
+- Name things well: clarity over brevity
+
+## Common Patterns
+
+- **Extract method**: Pull repeated logic into a named method
+- **Inline temp**: Remove unnecessary variables
+- **Simplify conditional**: Replace nested if/else with guard clauses
+```
+
+---
+
+## Copilot Prompt
+
+> **Prompt:**
+>
+> Add a skills system to the coding agent. Create the following:
+>
+> 1. **`src/CodingAgent.App/Skills/SkillLoader.cs`** — a class that:
+>    - On construction, scans a `skills/` folder for subdirectories
+>    - Each subdirectory must contain `metadata.yaml` (with `name` and `description` fields) and `SKILL.md`
+>    - Exposes `GetSkillMetadataSummary()` → returns a formatted string of all skill names + descriptions (for injection into the system prompt)
+>    - Exposes `LoadSkill(string skillName)` → reads and returns the contents of that skill's `SKILL.md`. Returns an error if skill not found.
+>
+> 2. **`skills/refactor/metadata.yaml`** and **`skills/refactor/SKILL.md`** — a sample refactoring skill.
+>
+> 3. **`skills/add-tests/metadata.yaml`** and **`skills/add-tests/SKILL.md`** — a sample test-writing skill.
+>
+> 4. **Update `Program.cs`** to:
+>    - Instantiate `SkillLoader` pointing at the `skills/` directory
+>    - Append `skillLoader.GetSkillMetadataSummary()` to the system prompt (so the agent always knows what skills are available)
+>    - Register `skillLoader.LoadSkill` as a function tool via `AIFunctionFactory.Create`
+>    - The agent will call `LoadSkill("refactor")` when it determines the refactor skill is relevant
+>
+> Parse YAML with simple string splitting (no external YAML library needed — the format is just `name: value` and `description: value`).
+
+---
+
+## Expected Outcome
+
+**`src/CodingAgent.App/Skills/SkillLoader.cs`**:
+
+```csharp
+using System.ComponentModel;
+
+namespace CodingAgent.App.Skills;
+
+public sealed class SkillLoader
+{
+    private readonly string _skillsDirectory;
+    private readonly Dictionary<string, SkillMetadata> _skills = new();
+
+    public SkillLoader(string skillsDirectory)
+    {
+        _skillsDirectory = skillsDirectory;
+        LoadAllMetadata();
+    }
+
+    private void LoadAllMetadata()
+    {
+        if (!Directory.Exists(_skillsDirectory)) return;
+
+        foreach (var dir in Directory.GetDirectories(_skillsDirectory))
+        {
+            var metadataPath = Path.Combine(dir, "metadata.yaml");
+            if (!File.Exists(metadataPath)) continue;
+
+            var metadata = ParseMetadataYaml(File.ReadAllText(metadataPath));
+            metadata.Directory = dir;
+            _skills[metadata.Name] = metadata;
+        }
+    }
+
+    public string GetSkillMetadataSummary()
+    {
+        if (_skills.Count == 0) return "";
+
+        var lines = new List<string> { "\n## Available Skills\n" };
+        foreach (var skill in _skills.Values)
+        {
+            lines.Add($"- **{skill.Name}**: {skill.Description}");
+        }
+        lines.Add("\nTo use a skill, call the LoadSkill tool with the skill name.");
+        return string.Join("\n", lines);
+    }
+
+    [Description("Load detailed instructions for a skill. Call this when a user's request matches a skill description.")]
+    public string LoadSkill(
+        [Description("Name of the skill to load")] string skillName)
+    {
+        if (!_skills.TryGetValue(skillName, out var metadata))
+            return $"Error: Skill '{skillName}' not found. Available: {string.Join(", ", _skills.Keys)}";
+
+        var skillPath = Path.Combine(metadata.Directory, "SKILL.md");
+        if (!File.Exists(skillPath))
+            return $"Error: SKILL.md not found for skill '{skillName}'.";
+
+        return File.ReadAllText(skillPath);
+    }
+
+    private static SkillMetadata ParseMetadataYaml(string yaml)
+    {
+        var name = "";
+        var description = "";
+        foreach (var line in yaml.Split('\n'))
+        {
+            if (line.StartsWith("name:"))
+                name = line["name:".Length..].Trim();
+            else if (line.StartsWith("description:"))
+                description = line["description:".Length..].Trim();
+            else if (!string.IsNullOrWhiteSpace(line) && !line.StartsWith("  ") && description == "")
+                continue;
+            else if (description != "" && (line.StartsWith("  ") || line.StartsWith(">")))
+                description += " " + line.Trim().TrimStart('>').Trim();
+        }
+        return new SkillMetadata { Name = name, Description = description };
+    }
+}
+
+public sealed class SkillMetadata
+{
+    public string Name { get; set; } = "";
+    public string Description { get; set; } = "";
+    public string Directory { get; set; } = "";
+}
+```
+
+**Updated system prompt injection in `Program.cs`**:
+
+```csharp
+using CodingAgent.App.Skills;
+
+var skillLoader = new SkillLoader("skills");
+systemPrompt += skillLoader.GetSkillMetadataSummary();
+
+// Add LoadSkill to the tools list
+var mainTools = new[]
+{
+    // ... existing tools ...
+    AIFunctionFactory.Create(skillLoader.LoadSkill),
+};
+```
+
+---
+
+## Verify
+
+```powershell
+dotnet build CodingAgent.sln
+dotnet run --project src/CodingAgent.App
+```
+
+Try:
+
+```
+> Refactor the FileTools class to separate read-only and write tools into different files
+```
+
+The agent should:
+1. Recognize this matches the "refactor" skill
+2. Call `LoadSkill("refactor")` to get detailed refactoring instructions
+3. Follow those instructions (read code → propose change → apply edit)
+
+---
+
+## What You Learned
+
+- **Progressive disclosure** keeps token costs low — metadata is cheap, full instructions are loaded on demand
+- Skills are a **composition pattern**: each skill bundles expertise that would otherwise need to be in the main prompt
+- The agent **decides** when a skill is relevant based on metadata descriptions
+- Skills are file-based and easy to add/edit without changing code
+- This pattern scales: you can have dozens of skills with minimal base cost
+
+---
+
+## Final Architecture
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│  System Prompt                                                │
+│  ├── .agent/system-prompt.md (base identity)                 │
+│  ├── .github/copilot-instructions.md (project context)       │
+│  └── Skill Metadata (always loaded, ~50 tokens each)         │
+│       ├── refactor: "Restructure existing code..."           │
+│       ├── add-tests: "Write unit tests..."                   │
+│       └── fix-bug: "Diagnose and fix bugs..."                │
+├──────────────────────────────────────────────────────────────┤
+│  Main Agent                                                   │
+│  Tools: Find, Read, List, Create, Edit, Delete,              │
+│         GatherContext, LoadSkill                              │
+│                      │                                        │
+│            ┌─────────┴─────────┐                             │
+│            ▼                   ▼                              │
+│  ┌──────────────────┐  ┌──────────────┐                     │
+│  │  Context Agent   │  │  Skills      │                      │
+│  │  (Find relevant  │  │  (JIT loaded │                      │
+│  │   codebase ctx)  │  │   expertise) │                      │
+│  └──────────────────┘  └──────────────┘                     │
+└──────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## Workshop Complete! 🎉
+
+You've built a coding agent with:
+1. ✅ Interactive chat loop with Azure OpenAI
+2. ✅ File system tools (read/write/search)
+3. ✅ Context sub-agent for intelligent code discovery
+4. ✅ Skills system with progressive disclosure
+
+### Next Steps (on your own)
+
+- Add streaming responses (`RunStreamingAsync`) for better UX
+- Implement tool approval for destructive operations
+- Add a `plan` skill that creates a multi-step plan before executing
+- Connect to MCP servers for additional tool integrations
+- Add middleware for logging, rate limiting, or cost tracking
