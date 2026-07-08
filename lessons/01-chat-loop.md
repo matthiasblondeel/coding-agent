@@ -136,14 +136,14 @@ Two levels of introspection:
 
 | Flag (or env var) | What it prints |
 |-------------------|----------------|
-| `--debug` (`CODING_AGENT_DEBUG=1`) | The **exact Responses API request JSON** for every call (via a pipeline policy), plus a role-tagged summary of the messages added each turn and token counts. |
-| `--debug-raw` (`CODING_AGENT_DEBUG_RAW=1`) | Everything in `--debug` **and** the raw response body JSON. |
+| `--debug` (`CODING_AGENT_DEBUG=1`) | The **pretty-printed, syntax-highlighted request _and_ response JSON** for every Responses API call (via a pipeline policy), plus a role-tagged summary of the messages added each turn and token counts. |
+| `--debug-raw` (`CODING_AGENT_DEBUG_RAW=1`) | Everything in `--debug` **and** the raw single-line JSON bytes exactly as sent/received on the wire. |
 
 ```powershell
 dotnet run --project src/CodingAgent.App -- --debug
 ```
 
-The request JSON is the real wire format sent to `POST /openai/responses` — it shows the `model`, the `instructions` (system prompt + project instructions + skill metadata = your full context), the `input` messages (roles + content, including tool results), and the `tools` array (each function's name + JSON-Schema parameters). Because the agent runs a tool loop, you'll see one request per model call:
+The request JSON is the real wire format sent to `POST /openai/responses` — it shows the `model`, the `instructions` (system prompt + project instructions + skill metadata = your full context), the `input` messages (roles + content, including tool results), and the `tools` array (each function's name + JSON-Schema parameters). The **response** JSON (the full `resp_...` object, including `output`, `status`, and `usage`) is printed right after. Because the agent runs a tool loop, you'll see one request/response pair per model call:
 
 ```jsonc
 POST https://<resource>.cognitiveservices.azure.com/openai/responses?api-version=2025-04-01-preview
@@ -175,7 +175,18 @@ After each turn a concise summary is also printed:
 [tokens: 2170/90 | messages: 3]
 ```
 
-The raw JSON dump is implemented as a `System.ClientModel` `PipelinePolicy` added to `AzureOpenAIClientOptions` only when a debug flag is set — a clean way to inspect the exact bytes on the wire without changing the agent code.
+The raw JSON dump is implemented as a `System.ClientModel` `PipelinePolicy` (`RawJsonLoggingPolicy`) added to `AzureOpenAIClientOptions` only when a debug flag is set — a clean way to inspect the exact bytes on the wire without changing the agent code.
+
+#### Pretty-printing & syntax highlighting
+
+The wire JSON is compact single-line bytes, which is unreadable for anything but the tiniest payload. `JsonConsole.Format` re-indents it and adds **ANSI syntax highlighting** in a single pass over the bytes using `Utf8JsonReader` (no external dependencies):
+
+- property names, string values, numbers, `true`/`false`/`null`, and punctuation each get their own colour;
+- strings are re-serialized with `JavaScriptEncoder.UnsafeRelaxedJsonEscaping` so unicode (e.g. em dashes in the instructions) stays readable;
+- colour is emitted only when writing to a real terminal — it auto-disables when output is redirected/piped or when the [`NO_COLOR`](https://no-color.org/) environment variable is set;
+- if the body isn't valid JSON, it's printed unchanged.
+
+Use `--debug-raw` when you need the exact unformatted bytes (e.g. to diff or replay a request) in addition to the pretty view.
 
 ### Stateful vs Stateless (`--stateless`)
 
@@ -213,6 +224,7 @@ Setting `StoredOutputEnabled = false` (`"store": false` on the wire) is sufficie
 - System prompt = the agent's core identity/behavior
 - Instructions file = additional project-specific context
 - By default the Responses API is **stateful** (`previous_response_id` chaining); `--stateless` (`store: false`) resends the full history each call, like Chat Completions
+- A `PipelinePolicy` can tap the raw wire JSON; a tiny `Utf8JsonReader`-based formatter (`JsonConsole`) pretty-prints and syntax-highlights it for readable `--debug` output
 
 ---
 

@@ -58,21 +58,34 @@ For destructive tools (create/edit/delete), we'll add a simple human-in-the-loop
 ```csharp
 using System.ComponentModel;
 using System.IO;
+using Microsoft.Extensions.FileSystemGlobbing;
+using Microsoft.Extensions.FileSystemGlobbing.Abstractions;
 
 namespace CodingAgent.App.Tools;
 
 public static class FileTools
 {
-    [Description("Search for files matching a glob pattern in the working directory.")]
+    [Description("Search for files matching a glob pattern (supports '*', '?' and '**'). A bare filename pattern like '*.cs' searches recursively.")]
     public static string FindFiles(
-        [Description("Glob pattern like '*.cs' or '**/*.json'")] string globPattern,
+        [Description("Glob pattern like '*.cs', 'src/*.json' or '**/*.md'")] string globPattern,
         [Description("Directory to search in (defaults to current directory)")] string? directory = null)
     {
         var dir = directory ?? Directory.GetCurrentDirectory();
-        var files = Directory.GetFiles(dir, globPattern, SearchOption.AllDirectories);
-        return files.Length == 0
-            ? "No files found."
-            : string.Join("\n", files.Select(f => Path.GetRelativePath(dir, f)));
+        if (!Directory.Exists(dir))
+            return $"Error: Directory '{dir}' not found.";
+
+        // A bare filename pattern (no path part) searches recursively.
+        var pattern = globPattern.Replace('\\', '/');
+        if (!pattern.Contains('/'))
+            pattern = "**/" + pattern;
+
+        var matcher = new Matcher();
+        matcher.AddInclude(pattern);
+        var result = matcher.Execute(new DirectoryInfoWrapper(new DirectoryInfo(dir)));
+
+        return result.HasMatches
+            ? string.Join("\n", result.Files.Select(f => f.Path))
+            : "No files found.";
     }
 
     [Description("Read the full content of a file.")]
@@ -143,31 +156,97 @@ public static class FileTools
 }
 ```
 
-**Updated `Program.cs`** (tool registration section):
+> **Gotcha — don't use `Directory.GetFiles` for globs.** Its `searchPattern` doesn't understand `**` or path separators, so a pattern like `**/*.json` or `.github/**` throws `IOException: The filename, directory name, or volume label syntax is incorrect`. Use `Microsoft.Extensions.FileSystemGlobbing.Matcher` instead — it supports `*`, `?`, and `**`. Add the package (its version must match what the Agent Framework already pulls in, e.g. `10.0.6`):
+>
+> ```xml
+> <PackageReference Include="Microsoft.Extensions.FileSystemGlobbing" />
+> ```
+
+### Tool approval via a `DelegatingAIFunction`
+
+Rather than duplicating each destructive method, wrap its `AIFunction` in a small `DelegatingAIFunction`. This preserves the tool's name, description, and JSON schema while injecting a confirmation prompt before the real method runs — and it returns a message (instead of throwing) when denied, so the model can react gracefully:
+
+```csharp
+using Microsoft.Extensions.AI;
+
+static AIFunction RequireApproval(AIFunction inner) => new ApprovalAIFunction(inner);
+
+internal sealed class ApprovalAIFunction(AIFunction inner) : DelegatingAIFunction(inner)
+{
+    protected override async ValueTask<object?> InvokeCoreAsync(
+        AIFunctionArguments arguments, CancellationToken cancellationToken)
+    {
+        Console.WriteLine($"⚠ Tool requires approval: {Name}");
+        foreach (var arg in arguments)
+            Console.WriteLine($"    {arg.Key} = {arg.Value}");
+        Console.Write("Approve? (y/n) ");
+
+        if (!string.Equals(Console.ReadLine()?.Trim(), "y", StringComparison.OrdinalIgnoreCase))
+            return $"Denied by user: '{Name}' was not executed.";
+
+        return await base.InvokeCoreAsync(arguments, cancellationToken);
+    }
+}
+```
+
+**Updated `Program.cs`** — register the tools (destructive ones wrapped for approval):
 
 ```csharp
 using Microsoft.Extensions.AI;
 using CodingAgent.App.Tools;
 
-// Create tools
-var tools = new[]
+var functions = new AIFunction[]
 {
     AIFunctionFactory.Create(FileTools.FindFiles),
     AIFunctionFactory.Create(FileTools.ReadFile),
     AIFunctionFactory.Create(FileTools.ListDirectory),
-    AIFunctionFactory.Create(FileTools.CreateFile),
-    AIFunctionFactory.Create(FileTools.EditFile),
-    AIFunctionFactory.Create(FileTools.DeleteFile),
+    RequireApproval(AIFunctionFactory.Create(FileTools.CreateFile)),
+    RequireApproval(AIFunctionFactory.Create(FileTools.EditFile)),
+    RequireApproval(AIFunctionFactory.Create(FileTools.DeleteFile)),
 };
-
-// Create agent with tools (Responses API)
-var responseClient = aoaiClient.GetResponsesClient();
-AIAgent agent = responseClient.AsAIAgent(
-    model: deploymentName,
-    instructions: systemPrompt,
-    name: "CodingAgent",
-    tools: tools);
 ```
+
+### Exposing the tool loop (now the default)
+
+`AIAgent.RunAsync` hides the **agentic loop**: internally a `FunctionInvokingChatClient` calls the model, invokes any tools it requests, feeds the results back, and calls the model again — repeating until the model replies with no more tool calls. To make that loop explicit, we drop to the raw `IChatClient` (via `AsIChatClient()`, which has **no** automatic function invocation) and drive the loop ourselves in `ManualToolLoop`. This is now the app's **default** run path — no flag required:
+
+```csharp
+// AsIChatClient() = raw chat client, NO automatic function invocation.
+var chatClient = aoaiClient.GetResponsesClient().AsIChatClient();
+var loop = new ManualToolLoop(chatClient, systemPrompt, deploymentName, functions, debug);
+
+var result = await loop.RunTurnAsync(input);
+Console.WriteLine(result.Text);
+Console.WriteLine($"[tokens: {result.InputTokens}/{result.OutputTokens} | tool-loops: {result.Iterations}]");
+```
+
+The core of `ManualToolLoop.RunTurnAsync`:
+
+```csharp
+_history.Add(new ChatMessage(ChatRole.User, userInput));
+
+while (true)
+{
+    // 1. Ask the model what to do next.
+    var response = await _chatClient.GetResponseAsync(_history, _options, cancellationToken);
+    _history.AddRange(response.Messages);
+
+    // 2. Any tool calls?
+    var calls = response.Messages.SelectMany(m => m.Contents).OfType<FunctionCallContent>().ToList();
+
+    // 3. None => final answer, loop ends.
+    if (calls.Count == 0) return new ManualTurnResult(response.Text, /* ... */);
+
+    // 4. Execute each tool and feed the result back as a Tool message, then loop.
+    foreach (var call in calls)
+    {
+        var result = await _functions[call.Name].InvokeAsync(new AIFunctionArguments(call.Arguments), cancellationToken);
+        _history.Add(new ChatMessage(ChatRole.Tool, [new FunctionResultContent(call.CallId, result)]));
+    }
+}
+```
+
+Because we now own the loop and keep the whole transcript client-side (`ChatOptions.RawRepresentationFactory => new CreateResponseOptions { StoredOutputEnabled = false }`), the app is inherently **stateless** — the separate `--stateless` flag from Lesson 1 is no longer needed. With `--debug` you'll see each `loop iteration N`, every tool call/result, and a final `tool-loops: N` count for the turn.
 
 ---
 
@@ -182,12 +261,13 @@ Try these interactions:
 
 ```
 > List the files in the src directory
+> Find all markdown files with the glob **/*.md
 > Read the file src/CodingAgent.App/Program.cs
-> Create a file called hello.txt with the content "Hello, World!"
-> Delete hello.txt
+> Create a file called hello.txt with the content "Hello, World!"   (approve with y)
+> Delete hello.txt   (try denying with n)
 ```
 
-The agent should call the appropriate tools and report results.
+The agent should call the appropriate tools and report results. Add `--debug` to watch the explicit tool loop iterate.
 
 ---
 
@@ -196,7 +276,9 @@ The agent should call the appropriate tools and report results.
 - Function tools are just C# methods with `[Description]` metadata
 - `AIFunctionFactory.Create` bridges C# methods into the tool-calling protocol
 - The agent autonomously decides *when* to call tools based on the user's request
-- Destructive operations should require human approval
+- Use `Microsoft.Extensions.FileSystemGlobbing.Matcher` for glob search — `Directory.GetFiles` can't handle `**` or path separators
+- Destructive operations should require human approval — a `DelegatingAIFunction` wrapper adds it without touching the tool's schema
+- `AIAgent.RunAsync` hides the agentic loop; using the raw `IChatClient` you can drive **call model → run tools → feed results → repeat** yourself and see every iteration
 - Tool results become part of the conversation, informing the agent's next response
 
 ---
