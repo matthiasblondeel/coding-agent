@@ -30,7 +30,7 @@ The context agent can reason about *what* to search for, execute multiple search
 > Add a context sub-agent to the coding agent. Create `src/CodingAgent.App/Agents/ContextAgent.cs`:
 >
 > 1. Create a `ContextAgentFactory` class with a method `CreateContextAgent` that:
->    - Creates a new `ChatClientAgent` using the same `AzureOpenAIClient` but with its own instructions:
+>    - Creates a new agent from the same Responses client (`responseClient.AsAIAgent(model: deploymentName, ...)`) but with its own instructions:
 >      "You are a codebase reader. Your job is to find files relevant to a given task. Use the search and read tools to explore the codebase, then return a summary of the relevant files and their contents. Be selective — only return code that is directly relevant."
 >    - Gives it these tools: `FindFiles`, `ReadFile`, `ListDirectory`, and a new `GrepSearch` tool
 >    - Returns the configured agent
@@ -90,6 +90,7 @@ public static string GrepSearch(
 ```csharp
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
+using OpenAI.Responses;
 using CodingAgent.App.Tools;
 
 namespace CodingAgent.App.Agents;
@@ -103,9 +104,9 @@ public static class ContextAgentFactory
         that is directly relevant to the task. Include file paths and relevant snippets.
         """;
 
-    public static AIAgent CreateContextAgent(IChatClient chatClient)
+    public static AIAgent CreateContextAgent(ResponsesClient responseClient, string model)
     {
-        var tools = new[]
+        var tools = new AITool[]
         {
             AIFunctionFactory.Create(FileTools.FindFiles),
             AIFunctionFactory.Create(FileTools.ReadFile),
@@ -113,7 +114,11 @@ public static class ContextAgentFactory
             AIFunctionFactory.Create(FileTools.GrepSearch),
         };
 
-        return new ChatClientAgent(chatClient, Instructions, tools: tools);
+        return responseClient.AsAIAgent(
+            model: model,
+            instructions: Instructions,
+            name: "ContextAgent",
+            tools: tools);
     }
 }
 ```
@@ -123,8 +128,9 @@ public static class ContextAgentFactory
 ```csharp
 using CodingAgent.App.Agents;
 
-// Create context sub-agent (shares the same chat client)
-var contextAgent = ContextAgentFactory.CreateContextAgent(chatClient);
+// Create context sub-agent (shares the same Responses client)
+var responseClient = aoaiClient.GetResponsesClient();
+var contextAgent = ContextAgentFactory.CreateContextAgent(responseClient, deploymentName);
 
 // Create a tool that delegates to the context agent
 [Description("Find relevant codebase context for a task. Returns relevant file snippets.")]

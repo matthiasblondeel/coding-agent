@@ -160,8 +160,10 @@ var tools = new[]
     AIFunctionFactory.Create(FileTools.DeleteFile),
 };
 
-// Create agent with tools
-AIAgent agent = chatClient.AsAIAgent(
+// Create agent with tools (Responses API)
+var responseClient = aoaiClient.GetResponsesClient();
+AIAgent agent = responseClient.AsAIAgent(
+    model: deploymentName,
     instructions: systemPrompt,
     name: "CodingAgent",
     tools: tools);

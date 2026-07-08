@@ -45,6 +45,8 @@ Authentication uses `DefaultAzureCredential` (falls back to Azure CLI, VS Code, 
 }
 ```
 
+> **Note on model APIs:** The lessons use the **Responses API** (`GetResponsesClient()`), which works for both Chat and reasoning/codex models. Reasoning/codex deployments (e.g. `gpt-5.3-codex`) support the Responses API *only* — Chat Completions returns HTTP 400. For an Azure AI Foundry / AI Services resource the endpoint may look like `https://<your-resource>.cognitiveservices.azure.com/` or `https://<your-resource>.services.ai.azure.com/`; use the deployment name (not the model name) for `DeploymentName`.
+
 ## Add appsettings.json to .gitignore
 
 Make sure your secrets don't get committed:
