@@ -130,9 +130,79 @@ dotnet run --project src/CodingAgent.App
 
 Type a message and verify you get a response from the LLM. Type `exit` to quit.
 
-### Debug Mode (stretch goal)
+### Debug Mode
 
-Add a `--debug` flag that prints the full message history and token counts after each turn. This helps participants understand context window growth.
+Two levels of introspection:
+
+| Flag (or env var) | What it prints |
+|-------------------|----------------|
+| `--debug` (`CODING_AGENT_DEBUG=1`) | The **exact Responses API request JSON** for every call (via a pipeline policy), plus a role-tagged summary of the messages added each turn and token counts. |
+| `--debug-raw` (`CODING_AGENT_DEBUG_RAW=1`) | Everything in `--debug` **and** the raw response body JSON. |
+
+```powershell
+dotnet run --project src/CodingAgent.App -- --debug
+```
+
+The request JSON is the real wire format sent to `POST /openai/responses` — it shows the `model`, the `instructions` (system prompt + project instructions + skill metadata = your full context), the `input` messages (roles + content, including tool results), and the `tools` array (each function's name + JSON-Schema parameters). Because the agent runs a tool loop, you'll see one request per model call:
+
+```jsonc
+POST https://<resource>.cognitiveservices.azure.com/openai/responses?api-version=2025-04-01-preview
+{
+  "model": "gpt-5.3-codex",
+  "tools": [
+    { "type": "function", "name": "ListDirectory",
+      "parameters": { "type": "object", "properties": { "path": { "type": ["string","null"] } } } },
+    { "type": "function", "name": "EditFile", "parameters": { /* ... */ } }
+    // ... one entry per registered tool
+  ],
+  "input": [
+    { "role": "user", "content": [ { "type": "input_text", "text": "List the files in the lessons directory." } ] }
+  ],
+  "instructions": "# You are a coding agent\n...## Available Skills\n- refactor: ...\n"
+}
+```
+
+After each turn a concise summary is also printed:
+
+```
+===== DEBUG: context added this turn (3 message(s)) =====
+[user] List the files in the lessons directory.
+[assistant] I’ll check the `lessons` directory and list its contents.
+[assistant] → tool call: ListDirectory(path=lessons)
+[tool] ← tool result: 00-setup.md ...
+[assistant] Here are the files in `lessons`: ...
+=====================================================
+[tokens: 2170/90 | messages: 3]
+```
+
+The raw JSON dump is implemented as a `System.ClientModel` `PipelinePolicy` added to `AzureOpenAIClientOptions` only when a debug flag is set — a clean way to inspect the exact bytes on the wire without changing the agent code.
+
+### Stateful vs Stateless (`--stateless`)
+
+By default the Agent Framework runs the Responses API in **stateful** mode: the first request sends the full input, and every later request sends only the *new* delta plus a `previous_response_id` pointing at the server-stored conversation. The transcript lives on the service, so `--debug` shows only the incremental message each turn.
+
+Pass `--stateless` (or `CODING_AGENT_STATELESS=1`) to flip to **stateless** mode:
+
+```powershell
+dotnet run --project src/CodingAgent.App -- --stateless --debug
+```
+
+Now every request carries the **entire transcript** (all prior user/assistant/tool messages) and there is no `previous_response_id` — exactly like the Chat Completions API. This makes context management fully visible under `--debug`.
+
+The only switch required is disabling server-side storage:
+
+```csharp
+var chatOptions = new ChatOptions
+{
+    Instructions = systemPrompt,
+    Tools = tools,
+    RawRepresentationFactory = _ => new CreateResponseOptions { StoredOutputEnabled = false },
+};
+var agentOptions = new ChatClientAgentOptions { Name = "CodingAgent", ChatOptions = chatOptions };
+agent = responseClient.AsAIAgent(agentOptions, model: deploymentName);
+```
+
+Setting `StoredOutputEnabled = false` (`"store": false` on the wire) is sufficient: with no retrievable server-side response to chain against, the framework automatically keeps the transcript client-side and resends it every turn. A custom `ChatHistoryProvider` is **not** required (and no in-memory implementation ships out of the box).
 
 ---
 
@@ -142,7 +212,7 @@ Add a `--debug` flag that prints the full message history and token counts after
 - `AgentSession` holds multi-turn conversation state
 - System prompt = the agent's core identity/behavior
 - Instructions file = additional project-specific context
-- Each `RunAsync` call sends the full history + new message to the LLM
+- By default the Responses API is **stateful** (`previous_response_id` chaining); `--stateless` (`store: false`) resends the full history each call, like Chat Completions
 
 ---
 
