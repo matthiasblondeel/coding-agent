@@ -94,7 +94,7 @@ description: >
 > 3. **`skills/fix-bug/SKILL.md`** — a sample bug-fixing skill.
 >
 > 4. **Update `Program.cs`** to:
->    - Instantiate `SkillLoader` pointing at the `skills/` directory
+>    - Instantiate `SkillLoader` pointing at the `skills/` directory (relative to the current working directory, since skills belong to the codebase being worked on)
 >    - Append `skillLoader.GetSkillMetadataSummary()` to the system prompt (so the agent always knows what skills are available)
 >    - Register `skillLoader.LoadSkill` as a function tool via `AIFunctionFactory.Create`
 >    - The agent will call `LoadSkill("refactor")` when it determines the refactor skill is relevant
@@ -224,6 +224,7 @@ public sealed class SkillMetadata
 ```csharp
 using CodingAgent.App.Skills;
 
+// Skills live in the working directory (the codebase being worked on)
 var skillLoader = new SkillLoader("skills");
 systemPrompt += skillLoader.GetSkillMetadataSummary();
 

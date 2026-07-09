@@ -30,11 +30,11 @@ Give this prompt to Copilot in VS Code (Ctrl+I in `Program.cs` or via Copilot Ch
 > Rewrite Program.cs and AgentSession.cs to implement an interactive coding agent using Microsoft Agent Framework with Azure OpenAI.
 >
 > Requirements:
-> 1. Load config from `appsettings.json` with keys `AzureOpenAI:Endpoint` and `AzureOpenAI:DeploymentName` (optional `AzureOpenAI:ApiKey`).
+> 1. Load config from `appsettings.json` with keys `AzureOpenAI:Endpoint` and `AzureOpenAI:DeploymentName` (optional `AzureOpenAI:ApiKey`). Set the configuration base path to the agent's home directory (see step 4) so the agent's own credentials load no matter where it's launched from.
 > 2. Create an `AzureOpenAIClient` — use `DefaultAzureCredential` if no API key, or `AzureKeyCredential` if key is provided.
 > 3. Get a responses client with `client.GetResponsesClient()` and create an agent via `.AsAIAgent(model: deploymentName, instructions: systemPrompt)`. (We use the **Responses API** because reasoning/codex deployments such as `gpt-5.3-codex` only support Responses, not Chat Completions.)
-> 4. Load the system prompt by reading `.agent/system-prompt.md` from the project root.
-> 5. Load `.github/copilot-instructions.md` and append it to the system prompt as additional context.
+> 4. Load the system prompt from `.agent/system-prompt.md`. This is the agent's own identity, so **resolve it relative to the agent's home directory — not the current working directory** — so the agent can be run from any folder (e.g. against another codebase). Discover the home directory by walking up from `AppContext.BaseDirectory` (the folder containing the built binary) until you find the one containing `.agent/`. Fall back to the current directory if no marker is found.
+> 5. Load `.github/copilot-instructions.md` from the **current working directory** (it's project context that belongs to whatever codebase you're working in) and append it to the system prompt as additional context.
 > 6. Implement a REPL loop:
 >    - Print `> ` prompt, read user input
 >    - If input is "exit" or "quit", break
@@ -75,8 +75,28 @@ using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
 using OpenAI.Responses;
 
-// Load configuration
+// Resolve the agent's home directory (where its bundled .agent/system-prompt.md
+// and appsettings.json live) by walking up from the binary location. The agent's
+// own identity and credentials load from here; project instructions and skills
+// come from the current working directory, so you can run it against any codebase.
+static string FindAgentHome()
+{
+    var dir = new DirectoryInfo(AppContext.BaseDirectory);
+    while (dir is not null)
+    {
+        if (Directory.Exists(Path.Combine(dir.FullName, ".agent")))
+            return dir.FullName;
+        dir = dir.Parent;
+    }
+    return Directory.GetCurrentDirectory();
+}
+
+var agentHome = FindAgentHome();
+
+// Load configuration from the agent home (appsettings.json holds the agent's
+// own credentials, so it travels with the agent — not the target codebase)
 var config = new ConfigurationBuilder()
+    .SetBasePath(agentHome)
     .AddJsonFile("appsettings.json", optional: true)
     .AddEnvironmentVariables()
     .Build();
@@ -90,8 +110,9 @@ AzureOpenAIClient aoaiClient = string.IsNullOrEmpty(apiKey)
     ? new AzureOpenAIClient(new Uri(endpoint), new DefaultAzureCredential())
     : new AzureOpenAIClient(new Uri(endpoint), new AzureKeyCredential(apiKey));
 
-// Load system prompt + instructions
-var systemPrompt = File.ReadAllText(".agent/system-prompt.md");
+// System prompt (the agent's identity) loads from the agent home...
+var systemPrompt = File.ReadAllText(Path.Combine(agentHome, ".agent", "system-prompt.md"));
+// ...but project instructions come from the working directory (the target codebase)
 if (File.Exists(".github/copilot-instructions.md"))
 {
     systemPrompt += "\n\n" + File.ReadAllText(".github/copilot-instructions.md");
@@ -129,6 +150,8 @@ dotnet run --project src/CodingAgent.App
 ```
 
 Type a message and verify you get a response from the LLM. Type `exit` to quit.
+
+> **Why `FindAgentHome()`?** The agent's own **system prompt** (`.agent/system-prompt.md`) and **credentials** (`appsettings.json`) travel with the agent, so they're resolved relative to the **agent home** (discovered from the binary location) and always load no matter where you launch from. Project-specific things — `.github/copilot-instructions.md`, the `skills/` folder (Lesson 4), and the file tools (Lesson 2) — are resolved against the **current working directory**, because they belong to whatever codebase you're pointing the agent at. That separation is what lets you `cd` into any project and run the agent against it: the agent keeps its identity and settings while picking up that project's instructions and skills.
 
 ### Debug Mode
 
