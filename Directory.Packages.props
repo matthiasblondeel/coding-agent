@@ -9,7 +9,8 @@
     <PackageVersion Include="Microsoft.Agents.AI.OpenAI" Version="1.10.0" />
 
     <!-- Azure OpenAI + Identity -->
-    <PackageVersion Include="Azure.AI.OpenAI" Version="2.2.0-beta.4" />
+    <PackageVersion Include="Azure.AI.OpenAI" Version="2.9.0-beta.1" />
+    <PackageVersion Include="OpenAI" Version="2.10.0" />
     <PackageVersion Include="Azure.Identity" Version="1.13.2" />
 
     <!-- Configuration -->
