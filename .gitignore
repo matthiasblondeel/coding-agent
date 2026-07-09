@@ -7,4 +7,3 @@ TestResults/
 *.nupkg
 *.snupkg
 artifacts/
-appsettings.json
