@@ -28,27 +28,30 @@ This is token-efficient: 10 skills cost ~500 tokens in metadata, but you'd need 
 ```
 skills/
 ├── refactor/
-│   ├── metadata.yaml       ← Always loaded (name + when to use)
-│   └── SKILL.md            ← Loaded on demand (detailed instructions)
-├── add-tests/
-│   ├── metadata.yaml
+│   └── SKILL.md            ← YAML frontmatter (always loaded) + instructions (on demand)
+├── fix-bug/
 │   └── SKILL.md
-└── fix-bug/
-    ├── metadata.yaml
+└── add-feature/
     └── SKILL.md
 ```
 
-**`metadata.yaml`** example:
-```yaml
+Each skill is a directory containing a single **`SKILL.md`** file. Following the
+[Agent Skills spec](https://platform.claude.com/docs/en/agents-and-tools/agent-skills/overview),
+the file has two parts:
+
+1. **YAML frontmatter** (between `---` fences) with `name` and `description` — always loaded into the system prompt.
+2. **Markdown body** — the full instructions, loaded only when the skill is triggered.
+
+**`SKILL.md`** example:
+```markdown
+---
 name: refactor
 description: >
   Restructure existing code to improve readability, reduce duplication,
   or improve performance. Use when the user asks to refactor, clean up,
   simplify, or reorganize code.
-```
+---
 
-**`SKILL.md`** example (loaded only when triggered):
-```markdown
 # Refactor Skill
 
 ## Workflow
@@ -82,13 +85,13 @@ description: >
 >
 > 1. **`src/CodingAgent.App/Skills/SkillLoader.cs`** — a class that:
 >    - On construction, scans a `skills/` folder for subdirectories
->    - Each subdirectory must contain `metadata.yaml` (with `name` and `description` fields) and `SKILL.md`
+>    - Each subdirectory must contain a single `SKILL.md` file with YAML frontmatter (`name` and `description` fields between `---` fences) followed by the instruction body
 >    - Exposes `GetSkillMetadataSummary()` → returns a formatted string of all skill names + descriptions (for injection into the system prompt)
->    - Exposes `LoadSkill(string skillName)` → reads and returns the contents of that skill's `SKILL.md`. Returns an error if skill not found.
+>    - Exposes `LoadSkill(string skillName)` → reads and returns the full contents of that skill's `SKILL.md`. Returns an error if skill not found.
 >
-> 2. **`skills/refactor/metadata.yaml`** and **`skills/refactor/SKILL.md`** — a sample refactoring skill.
+> 2. **`skills/refactor/SKILL.md`** — a sample refactoring skill.
 >
-> 3. **`skills/add-tests/metadata.yaml`** and **`skills/add-tests/SKILL.md`** — a sample test-writing skill.
+> 3. **`skills/fix-bug/SKILL.md`** — a sample bug-fixing skill.
 >
 > 4. **Update `Program.cs`** to:
 >    - Instantiate `SkillLoader` pointing at the `skills/` directory
@@ -96,7 +99,7 @@ description: >
 >    - Register `skillLoader.LoadSkill` as a function tool via `AIFunctionFactory.Create`
 >    - The agent will call `LoadSkill("refactor")` when it determines the refactor skill is relevant
 >
-> Parse YAML with simple string splitting (no external YAML library needed — the format is just `name: value` and `description: value`).
+> Parse the YAML frontmatter with simple string splitting (no external YAML library needed — read the block between the leading `---` fences and pull out the `name:` and `description:` lines).
 
 ---
 
@@ -126,10 +129,12 @@ public sealed class SkillLoader
 
         foreach (var dir in Directory.GetDirectories(_skillsDirectory))
         {
-            var metadataPath = Path.Combine(dir, "metadata.yaml");
-            if (!File.Exists(metadataPath)) continue;
+            var skillPath = Path.Combine(dir, "SKILL.md");
+            if (!File.Exists(skillPath)) continue;
 
-            var metadata = ParseMetadataYaml(File.ReadAllText(metadataPath));
+            var metadata = ParseFrontmatter(File.ReadAllText(skillPath));
+            if (string.IsNullOrEmpty(metadata.Name)) continue;
+
             metadata.Directory = dir;
             _skills[metadata.Name] = metadata;
         }
@@ -162,22 +167,47 @@ public sealed class SkillLoader
         return File.ReadAllText(skillPath);
     }
 
-    private static SkillMetadata ParseMetadataYaml(string yaml)
+    // Reads the YAML frontmatter block between the leading `---` fences of a
+    // SKILL.md file and extracts the `name` and `description` fields. Supports
+    // folded values (`>`) that continue on indented following lines.
+    private static SkillMetadata ParseFrontmatter(string content)
     {
+        var normalized = content.Replace("\r\n", "\n");
+        if (!normalized.StartsWith("---\n"))
+            return new SkillMetadata();
+
+        var end = normalized.IndexOf("\n---", 4, StringComparison.Ordinal);
+        if (end < 0) return new SkillMetadata();
+
+        var frontmatter = normalized[4..end];
+
         var name = "";
         var description = "";
-        foreach (var line in yaml.Split('\n'))
+        var readingDescription = false;
+
+        foreach (var line in frontmatter.Split('\n'))
         {
             if (line.StartsWith("name:"))
+            {
                 name = line["name:".Length..].Trim();
+                readingDescription = false;
+            }
             else if (line.StartsWith("description:"))
-                description = line["description:".Length..].Trim();
-            else if (!string.IsNullOrWhiteSpace(line) && !line.StartsWith("  ") && description == "")
-                continue;
-            else if (description != "" && (line.StartsWith("  ") || line.StartsWith(">")))
-                description += " " + line.Trim().TrimStart('>').Trim();
+            {
+                description = line["description:".Length..].Trim().TrimStart('>').Trim();
+                readingDescription = true;
+            }
+            else if (readingDescription && (line.StartsWith(" ") || line.StartsWith("\t")))
+            {
+                description += " " + line.Trim();
+            }
+            else if (!string.IsNullOrWhiteSpace(line))
+            {
+                readingDescription = false;
+            }
         }
-        return new SkillMetadata { Name = name, Description = description };
+
+        return new SkillMetadata { Name = name, Description = description.Trim() };
     }
 }
 
@@ -246,8 +276,8 @@ The agent should:
 │  ├── .github/copilot-instructions.md (project context)       │
 │  └── Skill Metadata (always loaded, ~50 tokens each)         │
 │       ├── refactor: "Restructure existing code..."           │
-│       ├── add-tests: "Write unit tests..."                   │
-│       └── fix-bug: "Diagnose and fix bugs..."                │
+│       ├── fix-bug: "Diagnose and fix bugs..."                │
+│       └── add-feature: "Implement new functionality..."     │
 ├──────────────────────────────────────────────────────────────┤
 │  Main Agent                                                   │
 │  Tools: Find, Read, List, Create, Edit, Delete,              │

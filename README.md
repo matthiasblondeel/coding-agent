@@ -16,7 +16,6 @@ Build a coding agent from scratch using **Microsoft Agent Framework** + **Azure 
 
 ```powershell
 dotnet build CodingAgent.sln
-dotnet test CodingAgent.sln
 dotnet run --project src/CodingAgent.App
 ```
 
@@ -38,7 +37,6 @@ Main Agent (chat loop + editing tools + GatherContext + LoadSkill)
 
 - **Solution**: `CodingAgent.sln`
 - **App project**: `src/CodingAgent.App`
-- **Test project**: `tests/CodingAgent.App.Tests`
 - **Lessons**: `lessons/`
 - **Skills**: `skills/`
 - **Agent config**: `.agent/system-prompt.md`

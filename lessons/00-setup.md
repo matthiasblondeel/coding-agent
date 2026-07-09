@@ -15,10 +15,9 @@
 git clone <repo-url> coding-agent
 cd coding-agent
 dotnet build CodingAgent.sln
-dotnet test CodingAgent.sln
 ```
 
-You should see **2 tests passed**. The app is a minimal skeleton we'll evolve into a full coding agent.
+The app is a minimal skeleton we'll evolve into a full coding agent.
 
 ## Configure Azure OpenAI Credentials
 
@@ -62,7 +61,6 @@ coding-agent/
 ├── src/CodingAgent.App/       ← Main app (we'll evolve this)
 │   ├── Program.cs             ← Entry point
 │   └── AgentSession.cs        ← Placeholder we'll replace
-├── tests/CodingAgent.App.Tests/
 ├── .agent/system-prompt.md    ← Default system prompt
 ├── .github/copilot-instructions.md
 ├── lessons/                   ← You are here
