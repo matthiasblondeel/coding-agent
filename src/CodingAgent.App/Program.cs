@@ -1,8 +1,10 @@
 using System.ClientModel.Primitives;
+using System.ComponentModel;
 using Azure;
 using Azure.AI.OpenAI;
 using Azure.Identity;
 using CodingAgent.App;
+using CodingAgent.App.Agents;
 using CodingAgent.App.Tools;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
@@ -67,11 +69,30 @@ if (File.Exists(projectInstructions))
 // human approval before executing.
 static AIFunction RequireApproval(AIFunction inner) => new ApprovalAIFunction(inner);
 
+// The Responses client is shared by the main tool loop and the context sub-agent.
+var responseClient = aoaiClient.GetResponsesClient();
+
+// ── Context sub-agent ────────────────────────────────────────────────────────
+// A read-only helper agent that searches the codebase and returns only the
+// relevant snippets. The main agent delegates to it via the GatherContext tool,
+// keeping the main window free of raw search noise.
+var contextAgent = ContextAgentFactory.CreateContextAgent(responseClient, deploymentName);
+
+[Description("Find relevant codebase context for a task. Delegates to a reader sub-agent and returns relevant file snippets.")]
+async Task<string> GatherContext(
+    [Description("Description of the task to find context for")] string taskDescription)
+{
+    var result = await contextAgent.RunAsync($"Find relevant code for this task: {taskDescription}");
+    var text = result.Text;
+    return string.IsNullOrWhiteSpace(text) ? "No relevant context found." : text;
+}
+
 var functions = new AIFunction[]
 {
     AIFunctionFactory.Create(FileTools.FindFiles),
     AIFunctionFactory.Create(FileTools.ReadFile),
     AIFunctionFactory.Create(FileTools.ListDirectory),
+    AIFunctionFactory.Create(GatherContext),
     RequireApproval(AIFunctionFactory.Create(FileTools.CreateFile)),
     RequireApproval(AIFunctionFactory.Create(FileTools.EditFile)),
     RequireApproval(AIFunctionFactory.Create(FileTools.DeleteFile)),
@@ -81,7 +102,7 @@ var functions = new AIFunction[]
 // AsIChatClient() = raw chat client, NO automatic function invocation. We drive
 // the call model → run tools → feed results → repeat loop ourselves, keeping the
 // whole transcript client-side (inherently stateless).
-var chatClient = aoaiClient.GetResponsesClient().AsIChatClient();
+var chatClient = responseClient.AsIChatClient();
 var loop = new ManualToolLoop(chatClient, systemPrompt, deploymentName, functions, debug);
 
 // ── REPL ─────────────────────────────────────────────────────────────────────

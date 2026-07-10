@@ -89,6 +89,42 @@ public static class FileTools
         return $"Edited: {filePath}";
     }
 
+    [Description("Search file contents for a pattern. Returns matching lines in 'file:line: text' format.")]
+    public static string GrepSearch(
+        [Description("Text pattern to search for (case-insensitive)")] string pattern,
+        [Description("File glob to limit the search (e.g., '*.cs'). Null searches all files.")] string? fileGlob = null)
+    {
+        var dir = Directory.GetCurrentDirectory();
+        var files = fileGlob is not null
+            ? Directory.GetFiles(dir, fileGlob, SearchOption.AllDirectories)
+            : Directory.GetFiles(dir, "*.*", SearchOption.AllDirectories);
+
+        var results = new List<string>();
+        foreach (var file in files)
+        {
+            // Skip build output and VCS noise.
+            var rel = Path.GetRelativePath(dir, file).Replace('\\', '/');
+            if (rel.Contains("/bin/") || rel.Contains("/obj/") || rel.StartsWith(".git/"))
+                continue;
+
+            string[] lines;
+            try { lines = File.ReadAllLines(file); }
+            catch { continue; } // unreadable / binary file
+
+            for (var i = 0; i < lines.Length; i++)
+            {
+                if (lines[i].Contains(pattern, StringComparison.OrdinalIgnoreCase))
+                    results.Add($"{rel}:{i + 1}: {lines[i].TrimStart()}");
+            }
+
+            if (results.Count > 50) break; // cap the result set
+        }
+
+        return results.Count == 0
+            ? "No matches found."
+            : string.Join("\n", results);
+    }
+
     [Description("Delete a file.")]
     public static string DeleteFile(
         [Description("Path to the file to delete")] string filePath)
