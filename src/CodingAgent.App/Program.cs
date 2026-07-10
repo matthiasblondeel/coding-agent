@@ -3,19 +3,15 @@ using Azure;
 using Azure.AI.OpenAI;
 using Azure.Identity;
 using CodingAgent.App;
-using Microsoft.Agents.AI;
+using CodingAgent.App.Tools;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Configuration;
-using OpenAI.Responses;
 
 // ── Flags ────────────────────────────────────────────────────────────────────
 // Debug prints the request/response JSON for every Responses API call plus a
-// per-turn message summary; debug-raw additionally dumps the raw wire bytes.
-// stateless flips the Responses API from server-side chaining to resending the
-// full transcript each turn (like Chat Completions).
+// per-turn tool-loop summary; debug-raw additionally dumps the raw wire bytes.
 var debug = HasFlag("--debug", "CODING_AGENT_DEBUG");
 var debugRaw = HasFlag("--debug-raw", "CODING_AGENT_DEBUG_RAW");
-var stateless = HasFlag("--stateless", "CODING_AGENT_STATELESS");
 if (debugRaw) debug = true;
 
 // ── Resolve the agent's home directory ───────────────────────────────────────
@@ -66,35 +62,32 @@ var projectInstructions = Path.Combine(Directory.GetCurrentDirectory(), ".github
 if (File.Exists(projectInstructions))
     systemPrompt += "\n\n" + File.ReadAllText(projectInstructions);
 
-// ── Build the agent (Responses API) ──────────────────────────────────────────
-var responseClient = aoaiClient.GetResponsesClient();
+// ── Build the tool set ───────────────────────────────────────────────────────
+// Read-only tools run freely; destructive ones are wrapped so they require
+// human approval before executing.
+static AIFunction RequireApproval(AIFunction inner) => new ApprovalAIFunction(inner);
 
-AIAgent agent;
-if (stateless)
+var functions = new AIFunction[]
 {
-    // Disable server-side storage: with no retrievable response to chain against,
-    // the framework keeps the transcript client-side and resends it every turn.
-    var chatOptions = new ChatOptions
-    {
-        Instructions = systemPrompt,
-        RawRepresentationFactory = _ => new CreateResponseOptions { StoredOutputEnabled = false },
-    };
-    var agentOptions = new ChatClientAgentOptions { Name = "CodingAgent", ChatOptions = chatOptions };
-    agent = responseClient.AsAIAgent(agentOptions, model: deploymentName);
-}
-else
-{
-    agent = responseClient.AsAIAgent(model: deploymentName, instructions: systemPrompt, name: "CodingAgent");
-}
+    AIFunctionFactory.Create(FileTools.FindFiles),
+    AIFunctionFactory.Create(FileTools.ReadFile),
+    AIFunctionFactory.Create(FileTools.ListDirectory),
+    RequireApproval(AIFunctionFactory.Create(FileTools.CreateFile)),
+    RequireApproval(AIFunctionFactory.Create(FileTools.EditFile)),
+    RequireApproval(AIFunctionFactory.Create(FileTools.DeleteFile)),
+};
 
-var session = await agent.CreateSessionAsync();
+// ── Build the manual tool loop (Responses API, raw IChatClient) ──────────────
+// AsIChatClient() = raw chat client, NO automatic function invocation. We drive
+// the call model → run tools → feed results → repeat loop ourselves, keeping the
+// whole transcript client-side (inherently stateless).
+var chatClient = aoaiClient.GetResponsesClient().AsIChatClient();
+var loop = new ManualToolLoop(chatClient, systemPrompt, deploymentName, functions, debug);
 
 // ── REPL ─────────────────────────────────────────────────────────────────────
 Console.WriteLine("Coding Agent (type 'exit' to quit)");
 Console.WriteLine("─────────────────────────────────");
-if (debug) Console.WriteLine($"[mode: {(stateless ? "stateless" : "stateful")} | debug{(debugRaw ? "-raw" : "")}]");
-
-var totalMessages = 0;
+if (debug) Console.WriteLine($"[mode: stateless | debug{(debugRaw ? "-raw" : "")}]");
 
 while (true)
 {
@@ -103,52 +96,14 @@ while (true)
     if (input is null || input is "exit" or "quit") break;
     if (string.IsNullOrWhiteSpace(input)) continue;
 
-    var response = await agent.RunAsync(input, session);
+    var result = await loop.RunTurnAsync(input);
 
-    Console.WriteLine(response);
+    Console.WriteLine(result.Text);
     Console.WriteLine();
-
-    var turnMessages = response.Messages?.Count ?? 0;
-    totalMessages += turnMessages;
-
-    if (debug)
-        PrintTurnSummary(input, response, turnMessages);
-
-    var usage = response.Usage;
-    var inTok = usage?.InputTokenCount ?? 0;
-    var outTok = usage?.OutputTokenCount ?? 0;
-    Console.WriteLine($"[tokens: {inTok}/{outTok} | messages: {totalMessages}]");
+    Console.WriteLine($"[tokens: {result.InputTokens}/{result.OutputTokens} | tool-loops: {result.Iterations}]");
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 static bool HasFlag(string flag, string envVar) =>
     Environment.GetCommandLineArgs().Contains(flag, StringComparer.OrdinalIgnoreCase) ||
     Environment.GetEnvironmentVariable(envVar) is "1" or "true";
-
-static void PrintTurnSummary(string input, AgentResponse response, int turnMessages)
-{
-    Console.WriteLine($"===== DEBUG: context added this turn ({turnMessages} message(s)) =====");
-    Console.WriteLine($"[user] {input}");
-    foreach (var message in response.Messages ?? [])
-    {
-        foreach (var content in message.Contents)
-        {
-            switch (content)
-            {
-                case FunctionCallContent call:
-                    var args = call.Arguments is null
-                        ? ""
-                        : string.Join(", ", call.Arguments.Select(a => $"{a.Key}={a.Value}"));
-                    Console.WriteLine($"[{message.Role.Value}] \u2192 tool call: {call.Name}({args})");
-                    break;
-                case FunctionResultContent result:
-                    Console.WriteLine($"[{message.Role.Value}] \u2190 tool result: {result.Result}");
-                    break;
-                case TextContent text when !string.IsNullOrWhiteSpace(text.Text):
-                    Console.WriteLine($"[{message.Role.Value}] {text.Text}");
-                    break;
-            }
-        }
-    }
-    Console.WriteLine("=====================================================");
-}
